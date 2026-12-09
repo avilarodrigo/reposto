@@ -1,107 +1,99 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { env } from 'cloudflare:workers'
-import { verifyJwt, getTokenFromRequest } from '@/lib/jwt'
-import {
-  getAllHosts,
-  createProperty,
-  createUser,
-  seedDemoProperties,
-  createInvite,
-  findUserByEmail,
-} from '@/lib/db'
-import { hashPassword } from '@/lib/password'
-
-type AdminPayload = NonNullable<Awaited<ReturnType<typeof verifyJwt>>>
-
-// Devolve o payload do admin autenticado ou uma Response de erro (401/403).
-async function requireAdmin(request: Request): Promise<AdminPayload | Response> {
-  const token = getTokenFromRequest(request)
-  if (!token) return json({ message: 'unauthorized' }, 401)
-
-  const payload = await verifyJwt(token, env.JWT_SECRET)
-  if (!payload) return json({ message: 'unauthorized' }, 401)
-
-  const adminEmails = (env.ADMIN_EMAILS ?? '')
-    .split(',')
-    .map((e: string) => e.trim().toLowerCase())
-
-  if (payload.role !== 'admin' && !adminEmails.includes(payload.email.toLowerCase())) {
-    return json({ message: 'forbidden' }, 403)
-  }
-  return payload
-}
+import { getAllHosts, findUserByEmail, createInvite } from '@/lib/db'
 
 export const Route = createFileRoute('/api/admin')({
   server: {
     handlers: {
-      GET: async ({ request }) => {
-        const admin = await requireAdmin(request)
-        if (admin instanceof Response) return admin
-
-        const hosts = await getAllHosts(env.DB)
-        return json({ hosts })
-      },
-
-      POST: async ({ request }) => {
-        const admin = await requireAdmin(request)
-        if (admin instanceof Response) return admin
-
-        const body = await request.json<any>()
-
-        switch (String(body.action ?? '')) {
-         case 'create-invite': {
-            const email = String(body.email ?? '').toLowerCase().trim()
-            if (!email || !email.includes('@')) {
-              return json({ message: 'E-mail inválido.' }, 400)
-            }
-            if (await findUserByEmail(env.DB, email)) {
-              return json({ message: 'Este e-mail já tem conta.' }, 409)
-            }
-            const token = await createInvite(env.DB, email, 'host')
-            const link = `${new URL(request.url).origin}/?token=${token}`
-            return json({
-              ok: true,
-              link,
-              message: 'Convite criado (válido por 7 dias). Envie o link ao anfitrião.',
-            })
-          }
-
-          case 'create-host': {
-            const email = String(body.email ?? '').toLowerCase().trim()
-            const name = String(body.name ?? '').trim()
-            const whatsapp = body.whatsapp ? String(body.whatsapp) : null
-            if (!email || !name) return json({ message: 'E-mail e nome são obrigatórios.' }, 400)
-
-            const tempPassword = crypto.randomUUID()
-            const hashed = await hashPassword(tempPassword)
-            const user = await createUser(env.DB, { email, name, password: hashed, role: 'host', whatsapp })
-            return json({ ok: true, userId: user.id, message: 'Anfitrião cadastrado.' })
-          }
-
-          case 'create-property': {
-            const hostId = String(body.hostId ?? '')
-            const name = String(body.name ?? '').trim()
-            const address = body.address ? String(body.address).trim() : null
-            if (!hostId || !name) {
-              return json({ message: 'Anfitrião e nome do imóvel são obrigatórios.' }, 400)
-            }
-            const id = await createProperty(env.DB, hostId, name, address)
-            return json({ ok: true, propertyId: id, message: 'Imóvel cadastrado com o kit padrão.' })
-          }
-
-          case 'seed-demo': {
-            const hostId = String(body.hostId ?? '')
-            if (!hostId) return json({ message: 'hostId é obrigatório.' }, 400)
-            await seedDemoProperties(env.DB, hostId)
-            return json({ ok: true, message: 'Três imóveis fictícios criados.' })
-          }
-
-          default:
-            return json({ message: 'Ação desconhecida.' }, 400)
+      GET: async () => {
+        try {
+          const hosts = await getAllHosts(env.DB)
+          return new Response(JSON.stringify({ hosts }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          })
+        } catch (error: any) {
+          console.error('Erro ao listar anfitriões:', error)
+          return json({ message: 'Não foi possível carregar a lista de anfitriões.' }, 500)
         }
       },
-    },
-  },
+      POST: async ({ request }) => {
+        try {
+          const body = await request.json<any>()
+          const { action } = body
+
+          // ==========================================
+          // ACTION: GERAR DADOS DE DEMONSTRAÇÃO
+          // ==========================================
+          if (action === 'generate-demo-data' || action === 'seed-demo') {
+            const { hostId } = body
+            if (!hostId) {
+              return json({ message: 'ID do anfitrião é obrigatório para gerar dados.' }, 400)
+            }
+
+            const { seedDemoProperties } = await import('@/lib/db')
+            await seedDemoProperties(env.DB, hostId)
+
+            return json({ success: true, message: 'Imóveis de demonstração criados com sucesso!' }, 200)
+          }
+
+          // ==========================================
+          // FLUXO DE CRIAR NOVO ANFITRIÃO (CADASTRO)
+          // ==========================================
+          if (action === 'create-host') {
+            const email = String(body.email ?? '').toLowerCase().trim()
+            const name = String(body.name ?? '').trim()
+            const whatsapp = body.whatsapp ? String(body.whatsapp).trim() : null
+
+            if (!email || !name) {
+              return json({ message: 'Nome e e-mail são obrigatórios.' }, 400)
+            }
+
+            const existingUser = await findUserByEmail(env.DB, email)
+            if (existingUser) {
+              return json({ message: 'Este e-mail já está cadastrado no sistema.' }, 409)
+            }
+
+            try {
+              const token = await createInvite(env.DB, email, 'host')
+              return json({ 
+                success: true, 
+                message: 'Anfitrião pré-cadastrado e convite gerado com sucesso.',
+                token 
+              }, 200)
+            } catch (dbError: any) {
+              console.error('Erro nas queries do banco D1 para convite:', dbError)
+              return json({ 
+                message: 'Erro de banco de dados ao salvar o convite.', 
+                error: dbError.message 
+              }, 500)
+            }
+          }
+
+          // ==========================================
+          // FLUXO DE CRIAR IMÓVEL
+          // ==========================================
+          if (action === 'create-property') {
+            const { hostId, name, address } = body
+            if (!hostId || !name) {
+              return json({ message: 'Campos obrigatórios ausentes.' }, 400)
+            }
+            const { createProperty } = await import('@/lib/db')
+            const propertyId = await createProperty(env.DB, hostId, name, address)
+            return json({ success: true, propertyId }, 200)
+          }
+
+          return json({ message: 'Ação administrativa não reconhecida.' }, 400)
+        } catch (globalError: any) {
+          console.error('Erro global na API do Admin:', globalError)
+          return json({ 
+            message: 'Erro interno no processamento da ação administrativa.',
+            error: globalError.message 
+          }, 500)
+        }
+      }
+    }
+  }
 })
 
 function json(data: unknown, status = 200) {
